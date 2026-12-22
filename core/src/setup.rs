@@ -23,6 +23,8 @@ const LIBRARY_FILE: &str = "/Documents/library.json";
 const IPA_FOLDER: &str = "/Documents/IPAs";
 /// The developer disk image, so Nimbus on the device can mount it for JIT after a restart.
 const DDI_FOLDER: &str = "/Documents/DDI";
+/// Says which files make up the disk image. It differs between versions, though not in size.
+const DDI_MANIFEST: &str = "BuildManifest.plist";
 /// Written by Nimbus on the device: until when the apps it refreshed itself keep working.
 const REFRESHED_FILE: &str = "/Documents/refreshed.json";
 /// Written by Nimbus on the device: the apps it installed itself from .ipa files.
@@ -156,6 +158,14 @@ pub async fn sync_phone(udid: &str, bundle_id: &str) -> Result<()> {
         .map(|file| (file.path.clone(), format!("{IPA_FOLDER}/{}", file.name)))
         .collect();
     if let Some(image) = crate::ddi::image_folder() {
+        // Another version on the device goes first, or its files would mix with the new ones:
+        // several have the same size in every version. The manifest is copied last, so the
+        // image only counts as there once it's complete.
+        let ours = std::fs::read(image.join(DDI_MANIFEST))?;
+        let theirs = read(&mut documents, &format!("{DDI_FOLDER}/{DDI_MANIFEST}")).await;
+        if theirs.as_ref() != Some(&ours) {
+            let _ = documents.remove_all(DDI_FOLDER).await;
+        }
         let _ = documents.mk_dir(DDI_FOLDER).await;
         let mut folders = vec![image.clone()];
         while let Some(folder) = folders.pop() {
@@ -174,6 +184,8 @@ pub async fn sync_phone(udid: &str, bundle_id: &str) -> Result<()> {
             }
         }
     }
+
+    uploads.sort_by_key(|(_, remote)| remote.ends_with(DDI_MANIFEST));
 
     let total: u64 = uploads
         .iter()
@@ -245,11 +257,15 @@ pub async fn phone_status(udid: &str, bundle_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn read_json(documents: &mut AfcClient, path: &str) -> Option<serde_json::Value> {
+async fn read(documents: &mut AfcClient, path: &str) -> Option<Vec<u8>> {
     let mut file = documents.open(path, AfcFopenMode::RdOnly).await.ok()?;
     let data = file.read_entire().await.ok();
     let _ = file.close().await;
-    serde_json::from_slice(&data?).ok()
+    data
+}
+
+async fn read_json(documents: &mut AfcClient, path: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&read(documents, path).await?).ok()
 }
 
 /// Saves a remote pairing file on this Mac, to try the connection the iPhone app makes.

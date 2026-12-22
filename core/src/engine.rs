@@ -510,11 +510,11 @@ async fn install_one<C: MaxCertsCallback>(
 async fn ddi(udid: &str, action: Option<&str>) -> Result<()> {
     let mut tunnel = device::tunnel_for(Some(udid)).await?;
     match action {
-        Some("mount") => crate::ddi::mount(&mut tunnel).await?,
+        Some("mount") => tunnel = crate::ddi::mounted_tunnel(udid).await?,
         Some("unmount") => crate::ddi::unmount(&mut tunnel).await?,
         _ => {}
     }
-    if action.is_some() {
+    if action == Some("unmount") {
         tunnel = device::tunnel_for(Some(udid)).await?;
     }
     io::emit(json!({

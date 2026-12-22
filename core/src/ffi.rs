@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::Notify;
 
 pub type NimbusCallback = extern "C" fn(context: *mut c_void, json: *const c_char);
@@ -28,14 +28,29 @@ struct CallbackTransport {
     context: *mut c_void,
     /// None means the app cancelled.
     replies: Mutex<Receiver<Option<Value>>>,
+    /// Whether the command is still running. The app frees `context` once it's done, while
+    /// other work, such as Teleport, can still have something to say.
+    open: RwLock<bool>,
 }
 
-// The app promises its callback and context can be used from any thread.
+impl CallbackTransport {
+    /// Ends the callbacks. Waits for one that's under way, so none runs after this.
+    fn close(&self) {
+        *self.open.write().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}
+
+// The app promises its callback and context can be used from any thread, until the command
+// is done.
 unsafe impl Send for CallbackTransport {}
 unsafe impl Sync for CallbackTransport {}
 
 impl io::Transport for CallbackTransport {
     fn emit(&self, value: Value) {
+        let open = self.open.read().unwrap_or_else(|e| e.into_inner());
+        if !*open {
+            return;
+        }
         if let Ok(text) = CString::new(value.to_string()) {
             (self.callback)(self.context, text.as_ptr());
         }
@@ -121,11 +136,13 @@ pub extern "C" fn nimbus_run(
             cancel: cancel.clone(),
         });
     }
-    io::set_transport(Arc::new(CallbackTransport {
+    let transport = Arc::new(CallbackTransport {
         callback,
         context,
         replies: Mutex::new(receiver),
-    }));
+        open: RwLock::new(true),
+    });
+    io::set_transport(transport.clone());
 
     let command = std::thread::Builder::new()
         .name("nimbus-engine".to_string())
@@ -145,6 +162,7 @@ pub extern "C" fn nimbus_run(
         .and_then(|thread| thread.join().ok())
         .unwrap_or(false);
 
+    transport.close();
     if let Ok(mut running) = RUNNING.lock() {
         *running = None;
     }
@@ -235,5 +253,31 @@ pub extern "C" fn nimbus_cancel() {
     {
         let _ = running.replies.send(None);
         running.cancel.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    extern "C" fn count(context: *mut c_void, _json: *const c_char) {
+        let calls = unsafe { &*(context as *const AtomicUsize) };
+        calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Teleport logs while it mounts the disk image, when no command runs. That used to call
+    /// back with the context of the last command, which the app had freed: a crash.
+    #[test]
+    fn no_callbacks_after_a_command_is_done() {
+        let calls = AtomicUsize::new(0);
+        let json = CString::new(r#"{"command": "no-such-command"}"#).unwrap();
+        let context = &calls as *const AtomicUsize as *mut c_void;
+        assert!(!nimbus_run(json.as_ptr(), count, context));
+        let during = calls.load(Ordering::SeqCst);
+        assert!(during > 0, "the command reports its error");
+
+        io::log("Mounting the developer disk image…");
+        assert_eq!(calls.load(Ordering::SeqCst), during);
     }
 }

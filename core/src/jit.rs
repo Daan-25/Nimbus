@@ -7,7 +7,7 @@
 //! region at x0 of x1 bytes, or allocate one when x0 is 0). The app-side half is described in
 //! StikJIT's integration guide; this is the debugger's half.
 
-use crate::{device, io};
+use crate::io;
 use anyhow::{Result, anyhow, bail};
 use idevice::{ReadWrite, RsdService, debug_proxy::DebugProxyClient};
 use serde_json::json;
@@ -42,18 +42,8 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Starts an app and enables JIT for it.
 pub async fn enable(udid: &str, bundle_id: &str) -> Result<()> {
     io::log("Connecting to the device…");
-    let mut tunnel = device::tunnel_for(Some(udid)).await?;
-    // The debugger comes with the developer disk image, which a restart removes.
-    if !crate::ddi::is_mounted(&tunnel) {
-        crate::ddi::mount(&mut tunnel).await?;
-        // The debugger shows up in a fresh list of services.
-        tunnel = device::tunnel_for(Some(udid)).await?;
-        if !crate::ddi::is_mounted(&tunnel) {
-            anyhow::bail!(
-                "The developer disk image is mounted, but the device still offers no debugger."
-            );
-        }
-    }
+    // The debugger comes with the developer disk image.
+    let mut tunnel = crate::ddi::mounted_tunnel(udid).await?;
 
     io::log("Starting the app…");
     // A fresh start: apps set up their JIT memory while they launch.

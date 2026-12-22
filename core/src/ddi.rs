@@ -5,11 +5,12 @@
 //! signs for that one device. Nimbus mounts that kind. Xcode ships the image; on a device,
 //! Nimbus uses the copy its Mac sent along.
 
-use crate::device::Tunnel;
+use crate::device::{self, Tunnel};
 use crate::{config, io};
 use anyhow::{Result, anyhow, bail};
 use idevice::cryptexd::{self, Cryptex1Assets};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The debugger's service only shows up once the image is mounted.
 const DEBUG_SERVICE: &str = "com.apple.internal.dt.remote.debugproxy";
@@ -34,7 +35,7 @@ pub fn image_folder() -> Option<PathBuf> {
 
 /// Mounts the image. The list of services in `tunnel` is from before the mount, so open a new
 /// tunnel to use the debugger.
-pub async fn mount(tunnel: &mut Tunnel) -> Result<()> {
+async fn mount(tunnel: &mut Tunnel) -> Result<()> {
     if !tunnel.services.services.contains_key(CRYPTEX_SERVICE) {
         bail!(
             "Nimbus can only mount the developer disk image on iOS 26.4 and later. On older \
@@ -57,6 +58,64 @@ pub async fn mount(tunnel: &mut Tunnel) -> Result<()> {
         .map_err(|e| anyhow!("Couldn't mount the developer disk image: {e} ({e:?})"))?;
     io::log("The developer disk image is mounted.");
     Ok(())
+}
+
+/// How long each try at mounting gets. It normally takes a few seconds.
+const TRIES: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
+/// Opening a tunnel takes several steps.
+const TUNNEL_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn tunnel(udid: &str) -> Result<Tunnel> {
+    tokio::time::timeout(TUNNEL_TIMEOUT, device::tunnel_for(Some(udid)))
+        .await
+        .map_err(|_| anyhow!("The connection to the device didn't answer."))?
+}
+
+/// A tunnel to a device with the image mounted, mounting it first when needed: a restart or an
+/// iOS update removes it.
+///
+/// Now and then, about one time in ten on iOS 27.3, the device takes in the whole image and then
+/// never answers, or says it couldn't mount it. Another try over a new connection works.
+pub async fn mounted_tunnel(udid: &str) -> Result<Tunnel> {
+    let mut problem = None;
+    for (attempt, limit) in TRIES.into_iter().enumerate() {
+        if attempt > 0 {
+            io::log("Mounting the developer disk image didn't work. Trying again…");
+        }
+        let mut connection = tunnel(udid).await?;
+        if is_mounted(&connection) {
+            return Ok(connection);
+        }
+        // Without an image or a way to mount it, trying again won't help. This says which.
+        if image_folder().is_none() || !connection.services.services.contains_key(CRYPTEX_SERVICE) {
+            mount(&mut connection).await?;
+        }
+        match tokio::time::timeout(limit, mount(&mut connection)).await {
+            // Its services show up in a fresh list, which the next round gets.
+            Ok(Ok(())) => {
+                drop(connection);
+                let connection = tunnel(udid).await?;
+                if is_mounted(&connection) {
+                    return Ok(connection);
+                }
+                problem = Some(anyhow!(
+                    "The developer disk image is mounted, but the device still offers no developer services."
+                ));
+            }
+            Ok(Err(error)) => problem = Some(error),
+            Err(_) => {
+                problem = Some(anyhow!(
+                    "The device didn't answer while mounting the developer disk image. Restart it and try again."
+                ));
+            }
+        }
+    }
+    Err(problem.unwrap_or_else(|| anyhow!("Couldn't mount the developer disk image.")))
 }
 
 /// Unmounts the image, which is what a restart does. For trying the mount again.

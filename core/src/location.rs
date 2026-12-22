@@ -3,7 +3,6 @@
 //! that set it stays open, so a task holds it open, apart from the engine's commands. The
 //! device is back on its real location as soon as the task stops.
 
-use crate::device;
 use crate::io;
 use anyhow::{Result, anyhow};
 use idevice::RsdService;
@@ -17,6 +16,25 @@ use tokio::sync::{mpsc, oneshot};
 
 /// How often the location is set again, which keeps the connection from going idle.
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
+
+const STACK_SIZE: usize = 16 * 1024 * 1024;
+
+/// How long the device gets to answer. A connection that's gone often doesn't say so, and
+/// Teleport would wait for it forever.
+const ANSWER: Duration = Duration::from_secs(15);
+
+/// Waits for `step`, but not forever. `what` starts the message when it fails.
+async fn within<T, E: std::fmt::Display>(
+    limit: Duration,
+    what: &str,
+    step: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, step).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(anyhow!("{what} failed: {e}")),
+        Err(_) => Err(anyhow!("{what} didn't answer.")),
+    }
+}
 
 enum Command {
     Move(f64, f64, oneshot::Sender<Result<()>>),
@@ -54,13 +72,18 @@ pub async fn teleport(udid: &str, latitude: f64, longitude: f64) -> Result<()> {
     let (sender, commands) = mpsc::channel(4);
     let (ready, started) = oneshot::channel();
     // Its own thread and runtime: the connection's futures can't move between threads, and
-    // the engine's futures need a large stack.
+    // the engine's futures need a large stack. The runtime is the kind commands use.
     let udid = udid.to_string();
     std::thread::Builder::new()
         .name("nimbus-teleport-hold".to_string())
-        .stack_size(16 * 1024 * 1024)
+        .stack_size(STACK_SIZE)
         .spawn(move || {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build();
+            match runtime {
                 Ok(runtime) => runtime.block_on(hold(udid, latitude, longitude, commands, ready)),
                 Err(e) => drop(ready.send(Err(anyhow!("Couldn't start Teleport: {e}")))),
             }
@@ -98,39 +121,27 @@ async fn hold(
     mut commands: mpsc::Receiver<Command>,
     ready: oneshot::Sender<Result<()>>,
 ) {
-    let mut tunnel = match device::tunnel_for(Some(&udid)).await {
+    // The Instruments service comes with the developer disk image.
+    let mut tunnel = match crate::ddi::mounted_tunnel(&udid).await {
         Ok(tunnel) => tunnel,
         Err(e) => return drop(ready.send(Err(e))),
     };
-    // The Instruments service comes with the developer disk image, which a restart removes.
-    if !crate::ddi::is_mounted(&tunnel) {
-        if let Err(e) = crate::ddi::mount(&mut tunnel).await {
-            return drop(ready.send(Err(e)));
-        }
-        tunnel = match device::tunnel_for(Some(&udid)).await {
-            Ok(tunnel) => tunnel,
-            Err(e) => return drop(ready.send(Err(e))),
-        };
-    }
-    let mut server =
-        match RemoteServerClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.services).await {
-            Ok(server) => server,
-            Err(e) => {
-                let error = anyhow!("Can't reach the device's developer services: {e}");
-                return drop(ready.send(Err(error)));
-            }
-        };
-    server.read_message(0).await.ok();
-    let mut location = match LocationSimulationClient::new(&mut server).await {
+    let server = RemoteServerClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.services);
+    let mut server = match within(ANSWER, "The device's developer services", server).await {
+        Ok(server) => server,
+        Err(e) => return drop(ready.send(Err(e))),
+    };
+    // The service introduces itself first. Without that, the next step says what's wrong.
+    let _ = tokio::time::timeout(ANSWER, server.read_message(0)).await;
+    let client = LocationSimulationClient::new(&mut server);
+    let mut location = match within(ANSWER, "The device's location service", client).await {
         Ok(location) => location,
-        Err(e) => {
-            let error = anyhow!("Can't reach the device's location service: {e}");
-            return drop(ready.send(Err(error)));
-        }
+        Err(e) => return drop(ready.send(Err(e))),
     };
     let (mut latitude, mut longitude) = (latitude, longitude);
-    if let Err(e) = location.set(latitude, longitude).await {
-        return drop(ready.send(Err(anyhow!("Couldn't set the location: {e}"))));
+    let set = location.set(latitude, longitude);
+    if let Err(e) = within(ANSWER, "The device's location service", set).await {
+        return drop(ready.send(Err(e)));
     }
     let _ = ready.send(Ok(()));
 
@@ -138,10 +149,8 @@ async fn hold(
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Move(new_latitude, new_longitude, reply)) => {
-                    let result = location
-                        .set(new_latitude, new_longitude)
-                        .await
-                        .map_err(|e| anyhow!("Couldn't set the location: {e}"));
+                    let set = location.set(new_latitude, new_longitude);
+                    let result = within(ANSWER, "The device's location service", set).await;
                     let failed = result.is_err();
                     if !failed {
                         (latitude, longitude) = (new_latitude, new_longitude);
@@ -162,7 +171,8 @@ async fn hold(
                 }
             },
             _ = tokio::time::sleep(KEEP_ALIVE) => {
-                if location.set(latitude, longitude).await.is_err() {
+                let set = location.set(latitude, longitude);
+                if within(ANSWER, "The device's location service", set).await.is_err() {
                     // The connection is gone, and with it the location.
                     return;
                 }
