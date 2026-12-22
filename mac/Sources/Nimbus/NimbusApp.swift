@@ -75,6 +75,9 @@ private struct MenuBarContent: View {
         Button("Refresh All Apps") { model.refreshAll() }
             .disabled(model.isBusy || model.libraryAppsOnDevice.isEmpty || !model.hasCredentials || model.isRateLimited)
         Divider()
+        if let update = model.update {
+            Button("Nimbus \(update.version) Is Available…") { NSWorkspace.shared.open(update.page) }
+        }
         SettingsLink {
             Text("Settings…")
         }

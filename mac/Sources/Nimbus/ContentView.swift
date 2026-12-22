@@ -182,6 +182,7 @@ private struct MyAppsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                if model.showsUpdateNotice, let update = model.update { UpdateNotice(update: update) }
                 if !model.hasCredentials { signInCard }
                 if model.isRateLimited { rateLimitCard }
                 if model.selectedDevice == nil { noDeviceCard }
@@ -412,6 +413,33 @@ private struct AccountSettings: View {
     }
 }
 
+/// One quiet line about a newer Nimbus.
+private struct UpdateNotice: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
+    let update: Release
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Nimbus \(update.version) is available")
+            if let installed = Release.installed {
+                Text("You have \(installed)").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("View Update") { openURL(update.page) }
+                .glassButton()
+            Button("Close", systemImage: "xmark") { model.dismissUpdateNotice() }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Hide this until the next version")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassCard()
+    }
+}
+
 private struct RefreshSettings: View {
     @Environment(AppModel.self) private var model
 
@@ -425,6 +453,13 @@ private struct RefreshSettings: View {
                 Text(model.rememberPassword
                      ? "Nimbus refreshes your apps two days before they expire, while it's running and your device is connected. Over Wi-Fi, too, if you turned on \"Show this iPhone when on Wi-Fi\" in Finder."
                      : "Turn on \"Remember password in Keychain\" under Account so Nimbus can refresh on its own.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Check for new versions of Nimbus", isOn: $model.checksForUpdates)
+            } footer: {
+                Text("Once a day, Nimbus asks GitHub for the newest version. That sends nothing about you or your apps.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

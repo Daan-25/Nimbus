@@ -276,9 +276,51 @@ final class AppModel {
                 if Date.now.timeIntervalSince(lastSourcesReload) > Self.autoRefreshInterval {
                     await reloadSources()
                 }
+                await checkForUpdateIfDue()
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+    }
+
+    // MARK: Updates of Nimbus
+
+    /// Whether to ask GitHub once a day if there's a newer Nimbus.
+    var checksForUpdates = UserDefaults.standard.object(forKey: "checksForUpdates") as? Bool ?? true {
+        didSet { defaults.set(checksForUpdates, forKey: "checksForUpdates") }
+    }
+    /// The newest release GitHub mentioned. Kept, so the notice is there right after a restart.
+    private var latestVersion = UserDefaults.standard.string(forKey: "latestVersion") {
+        didSet { defaults.set(latestVersion, forKey: "latestVersion") }
+    }
+    /// The version the user closed the notice for. A later one shows up again.
+    private var dismissedVersion = UserDefaults.standard.string(forKey: "dismissedVersion") {
+        didSet { defaults.set(dismissedVersion, forKey: "dismissedVersion") }
+    }
+    private var nextUpdateCheck = UserDefaults.standard.object(forKey: "nextUpdateCheck") as? Date ?? .distantPast {
+        didSet { defaults.set(nextUpdateCheck, forKey: "nextUpdateCheck") }
+    }
+
+    /// A newer Nimbus than this one, if there is one.
+    var update: Release? {
+        guard checksForUpdates, let installed = Release.installed,
+              let release = latestVersion.flatMap({ Release(tag: "v\($0)") }),
+              release.isNewer(than: installed)
+        else { return nil }
+        return release
+    }
+
+    /// Whether to show the notice about it in the window.
+    var showsUpdateNotice: Bool { update != nil && update?.version != dismissedVersion }
+
+    func dismissUpdateNotice() { dismissedVersion = update?.version }
+
+    private func checkForUpdateIfDue() async {
+        guard checksForUpdates, nextUpdateCheck < .now else { return }
+        // Offline, say: try again in an hour. Not finding out isn't worth an error.
+        nextUpdateCheck = .now.addingTimeInterval(60 * 60)
+        guard let release = try? await Release.latest() else { return }
+        latestVersion = release.version
+        nextUpdateCheck = .now.addingTimeInterval(24 * 60 * 60)
     }
 
     func refreshDevices() async {

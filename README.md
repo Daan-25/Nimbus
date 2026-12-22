@@ -29,6 +29,8 @@ It's an alternative to AltStore and SideStore, built to remove the parts that ge
   lasts while Nimbus runs: it keeps running in the background with the location arrow on, and the device is back on
   its real location when you close Nimbus or turn off LocalDevVPN. Some games block accounts that do this.
 - **No separate server.** No AltServer and no mail plug-in. One app does everything.
+- **Says when there's a new version.** Once a day the Mac app asks GitHub for the newest release and shows one line when
+  there is one. That sends nothing about you or your apps, and you can turn it off in Settings.
 - **Clear errors.** Common problems come with a plain explanation of what to do.
 - **Your password stays on your Mac.** It goes only to Apple, and the Keychain stores it only if you ask.
 
