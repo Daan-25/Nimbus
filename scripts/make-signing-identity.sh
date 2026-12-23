@@ -1,10 +1,12 @@
 #!/bin/bash
 # Creates a certificate to sign Nimbus with, once per Mac that builds it.
 #
-# Why: the Keychain remembers which app may read an item by the app's signature. Without a
+# Why: macOS remembers which app you gave a permission to by the app's signature. Without a
 # certificate, a build's signature is a fingerprint of that exact build, so every new build is
-# a stranger and the Keychain asks for your password again. Signed with the same certificate,
-# every build is the same app to the Keychain, and "Always Allow" keeps counting.
+# a stranger. Signed with the same certificate, every build is the same app.
+#
+# The Keychain is stricter. Unless the certificate comes from Apple, it also remembers the exact
+# build, so it still asks for your password after every build.
 #
 # The certificate is made here, signed by itself, and carries no name but "Nimbus Code Signing".
 # It doesn't make Nimbus notarized: other Macs still ask to allow the app the first time.

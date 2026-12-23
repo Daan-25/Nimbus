@@ -36,6 +36,10 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
     }
 
     private(set) var trip: Trip?
+    /// The orbit of the space station, while the device flies along with it.
+    private(set) var station: Orbit?
+    /// Where the device was held before it went aboard.
+    private var ground: (place: CLLocationCoordinate2D, name: String?)?
     private(set) var isFindingRoute = false
     /// Why there's no trip to the place that was picked.
     var routeProblem: String?
@@ -59,9 +63,14 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
 
     /// Moves the device to a place.
     func go(to coordinate: CLLocationCoordinate2D, name: String?, udid: String) {
+        move(to: coordinate, name: name, aboard: nil, udid: udid)
+    }
+
+    private func move(to coordinate: CLLocationCoordinate2D, name: String?, aboard orbit: Orbit?, udid: String) {
         guard state != .moving else { return }
         let step = travel
         endTrip()
+        station = orbit
         state = .moving
         place = coordinate
         placeName = name
@@ -72,12 +81,14 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
             await step?.value
             let error = await Self.teleport(udid: udid, to: coordinate)
             if let error {
+                self.endTrip()
                 self.state = .failed(error)
                 self.stayAwake(false)
             } else {
                 self.state = .active
                 self.stayAwake(true)
                 self.watch(udid: udid)
+                if let orbit { self.travel = Task { await self.follow(orbit, udid: udid) } }
             }
         }
     }
@@ -134,6 +145,8 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
         travel = nil
         if trip != nil { placeName = nil }
         trip = nil
+        station = nil
+        ground = nil
         routeProblem = nil
     }
 
@@ -170,6 +183,43 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    // MARK: The space station
+
+    /// Takes the device to the space station and keeps it there, at the speed it flies.
+    func board(_ orbit: Orbit, udid: String) {
+        guard state != .moving else { return }
+        let before = isActive ? place.map { (place: $0, name: placeName) } : nil
+        move(to: orbit.position(at: .now).coordinate, name: "the ISS", aboard: orbit, udid: udid)
+        ground = before
+    }
+
+    /// Back to where the device was held before, or else to its real location.
+    func returnToEarth(udid: String?) {
+        if let ground, let udid {
+            go(to: ground.place, name: ground.name, udid: udid)
+        } else {
+            stop()
+        }
+    }
+
+    /// Moves the device along with the station, about once a second.
+    private func follow(_ orbit: Orbit, udid: String) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            let next = orbit.position(at: .now).coordinate
+            if let error = await Self.teleport(udid: udid, to: next) {
+                guard !Task.isCancelled else { return }
+                lose(error)
+                return
+            }
+            guard !Task.isCancelled else { return }
+            place = next
+        }
+    }
+
+    // MARK: The connection
+
     private func lose(_ error: String) {
         endTrip()
         watchdog?.cancel()
@@ -200,8 +250,9 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
                 try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled, state == .active, let place else { return }
                 if nimbus_teleport_active() { continue }
-                // A trip sets the next place itself, and connects again for it.
+                // A trip sets the next place itself, and connects again for it. So does the station.
                 if let trip, !trip.isPaused { continue }
+                if station != nil { continue }
                 if let error = await Self.teleport(udid: udid, to: place) {
                     guard !Task.isCancelled else { return }
                     lose(error)

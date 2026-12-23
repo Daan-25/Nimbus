@@ -29,6 +29,8 @@ It's an alternative to AltStore and SideStore, built to remove the parts that ge
   lasts while Nimbus runs: it keeps running in the background with the location arrow on, and the device is back on
   its real location when you close Nimbus or turn off LocalDevVPN. Some games block accounts that do this.
   From there it can also travel: pick a second place and the device walks, bikes or drives there over real roads.
+  Or search for ISS, and it flies along with the International Space Station, wherever that is right now. The
+  clock and alarms can follow the time zone below, until ten minutes after you land.
 - **No separate server.** No AltServer and no mail plug-in. One app does everything.
 - **Says when there's a new version.** Once a day the Mac app asks GitHub for the newest release and shows one line when
   there is one. That sends nothing about you or your apps, and you can turn it off in Settings.
@@ -63,9 +65,9 @@ You need Xcode (or the Command Line Tools) and [Rust](https://rustup.rs).
 open build/Nimbus.app
 ```
 
-The Keychain asks for your password again after every build, because each build has a new signature. Run
-`./scripts/make-signing-identity.sh` once to sign builds with a certificate of their own; after that, choosing
-Always Allow sticks.
+The Keychain asks for your Mac's password again after every build, and after every new release. Nimbus isn't
+signed with a certificate from Apple, so macOS trusts only the exact version you allowed. Choose Always Allow,
+and it won't ask again until the next one.
 
 `./scripts/package.sh` also packs the app into `build/Nimbus-<version>.dmg`. The icons are drawn in code, in
 `shared/NimbusIcon.swift`.
@@ -179,6 +181,7 @@ downloading those needs a Patreon sign-in.
 - [idevice](https://github.com/jkcoxson/idevice) by jkcoxson: communication with iOS devices
 - [AltStore](https://github.com/altstoreio/AltStore) and [SideStore](https://github.com/SideStore/SideStore), which made all of this possible
 - [StikDebug](https://github.com/StikDebug/StikDebug), whose JIT protocol for iOS 26 Nimbus speaks
+- [CelesTrak](https://celestrak.org) and [Where the ISS at?](https://wheretheiss.at), which pass on the orbit of the space station
 
 ## License
 
