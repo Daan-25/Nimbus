@@ -181,16 +181,24 @@ async fn hold(
     }
 }
 
-/// For nimbus-helper: moves the device and holds it there until the helper is stopped.
-pub async fn hold_until_stopped(udid: &str, latitude: &str, longitude: &str) -> Result<()> {
-    let latitude: f64 = latitude
-        .parse()
-        .map_err(|_| anyhow!("That's not a latitude: {latitude}"))?;
-    let longitude: f64 = longitude
-        .parse()
-        .map_err(|_| anyhow!("That's not a longitude: {longitude}"))?;
-    teleport(udid, latitude, longitude).await?;
-    io::emit(json!({ "event": "location", "latitude": latitude, "longitude": longitude }));
+/// For nimbus-helper: moves the device to a place and holds it there until the helper is
+/// stopped. With more places, it goes to the next one every second first.
+pub async fn hold_until_stopped(udid: &str, places: &[String]) -> Result<()> {
+    if places.is_empty() || places.len() % 2 != 0 {
+        return Err(anyhow!("Give a latitude and a longitude for each place."));
+    }
+    let number = |text: &String| -> Result<f64> {
+        text.parse()
+            .map_err(|_| anyhow!("That's not a latitude or longitude: {text}"))
+    };
+    for (index, place) in places.chunks(2).enumerate() {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let (latitude, longitude) = (number(&place[0])?, number(&place[1])?);
+        teleport(udid, latitude, longitude).await?;
+        io::emit(json!({ "event": "location", "latitude": latitude, "longitude": longitude }));
+    }
     while is_active() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

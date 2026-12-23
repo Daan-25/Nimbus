@@ -22,8 +22,30 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
     private(set) var place: CLLocationCoordinate2D?
     private(set) var placeName: String?
 
+    /// A journey from one place to another, at the pace of someone walking, biking or driving.
+    struct Trip {
+        let path: RoutePath
+        let mode: TravelMode
+        let destination: CLLocationCoordinate2D
+        let name: String?
+        var travelled: CLLocationDistance = 0
+        var isPaused = false
+
+        var remaining: CLLocationDistance { max(path.length - travelled, 0) }
+        var timeLeft: TimeInterval { remaining / mode.speed }
+    }
+
+    private(set) var trip: Trip?
+    private(set) var isFindingRoute = false
+    /// Why there's no trip to the place that was picked.
+    var routeProblem: String?
+
     private let locations = CLLocationManager()
     private var watchdog: Task<Void, Never>?
+    private var travel: Task<Void, Never>?
+    /// The last request to move the device or put it back. Each waits for the one before it, so
+    /// a place that was still under way can't undo a later stop.
+    private var lastRequest: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -38,32 +60,121 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
     /// Moves the device to a place.
     func go(to coordinate: CLLocationCoordinate2D, name: String?, udid: String) {
         guard state != .moving else { return }
+        let step = travel
+        endTrip()
         state = .moving
         place = coordinate
         placeName = name
         if locations.authorizationStatus == .notDetermined {
             locations.requestWhenInUseAuthorization()
         }
-        Task {
+        request {
+            await step?.value
             let error = await Self.teleport(udid: udid, to: coordinate)
             if let error {
-                state = .failed(error)
-                stayAwake(false)
+                self.state = .failed(error)
+                self.stayAwake(false)
             } else {
-                state = .active
-                stayAwake(true)
-                watch(udid: udid)
+                self.state = .active
+                self.stayAwake(true)
+                self.watch(udid: udid)
             }
+        }
+    }
+
+    private func request(_ work: @escaping @MainActor () async -> Void) {
+        let before = lastRequest
+        lastRequest = Task {
+            await before?.value
+            await work()
         }
     }
 
     /// Puts the device back on its real location.
     func stop() {
+        let busy = [watchdog, travel]
+        endTrip()
         watchdog?.cancel()
         watchdog = nil
         stayAwake(false)
         state = .off
-        Task.detached { nimbus_teleport_stop() }
+        request {
+            for task in busy { await task?.value }
+            await Task.detached { nimbus_teleport_stop() }.value
+        }
+    }
+
+    // MARK: Travelling
+
+    /// Travels to a place from where the device is held now, over roads and paths.
+    func travel(to destination: CLLocationCoordinate2D, name: String?, mode: TravelMode, udid: String) {
+        guard isActive, let start = place, !isFindingRoute else { return }
+        endTrip()
+        isFindingRoute = true
+        routeProblem = nil
+        Task {
+            defer { isFindingRoute = false }
+            do {
+                let path = try await mode.route(from: start, to: destination)
+                // Moved or stopped while Apple Maps was looking.
+                guard isActive, place == start else { return }
+                trip = Trip(path: path, mode: mode, destination: destination, name: name)
+                travel = Task { await follow(udid: udid) }
+            } catch {
+                routeProblem = (error as NSError).localizedFailureReason ?? error.localizedDescription
+            }
+        }
+    }
+
+    func pauseOrResume() { trip?.isPaused.toggle() }
+
+    /// Ends the trip. The device stays where it got to.
+    func endTrip() {
+        travel?.cancel()
+        travel = nil
+        if trip != nil { placeName = nil }
+        trip = nil
+        routeProblem = nil
+    }
+
+    /// Moves the device along the trip, about once a second.
+    private func follow(udid: String) async {
+        var last = Date.now
+        while !Task.isCancelled, var current = trip {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            // By the clock, as a step can take longer. But not a leap after a long wait.
+            let passed = min(Date.now.timeIntervalSince(last), 3)
+            last = .now
+            guard let latest = trip else { return }
+            current = latest
+            if current.isPaused { continue }
+
+            current.travelled = min(current.travelled + current.mode.speed * passed, current.path.length)
+            guard let next = current.path.coordinate(at: current.travelled) else { return endTrip() }
+            if let error = await Self.teleport(udid: udid, to: next) {
+                guard !Task.isCancelled else { return }
+                lose(error)
+                return
+            }
+            guard !Task.isCancelled else { return }
+            place = next
+            placeName = nil
+            trip?.travelled = current.travelled
+            if current.remaining == 0 {
+                trip = nil
+                travel = nil
+                placeName = current.name
+                return
+            }
+        }
+    }
+
+    private func lose(_ error: String) {
+        endTrip()
+        watchdog?.cancel()
+        state = .failed("Lost the connection, so this device is back on its real location. \(error)")
+        stayAwake(false)
     }
 
     func dismissFailure() {
@@ -89,10 +200,11 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
                 try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled, state == .active, let place else { return }
                 if nimbus_teleport_active() { continue }
+                // A trip sets the next place itself, and connects again for it.
+                if let trip, !trip.isPaused { continue }
                 if let error = await Self.teleport(udid: udid, to: place) {
                     guard !Task.isCancelled else { return }
-                    state = .failed("Lost the connection, so this device is back on its real location. \(error)")
-                    stayAwake(false)
+                    lose(error)
                     return
                 }
             }
@@ -127,161 +239,5 @@ final class Teleport: NSObject, CLLocationManagerDelegate {
         case .authorizedAlways, .authorizedWhenInUse: true
         default: false
         }
-    }
-}
-
-/// The Teleport tab: a map to pick a place, and a button to go there.
-struct TeleportView: View {
-    @Environment(PhoneModel.self) private var model
-    @State private var teleport = Teleport.shared
-    @State private var camera = MapCameraPosition.automatic
-    @State private var picked: CLLocationCoordinate2D?
-    @State private var pickedName: String?
-    @State private var search = ""
-    @State private var results: [MKMapItem] = []
-
-    var body: some View {
-        NavigationStack {
-            MapReader { map in
-                Map(position: $camera) {
-                    if let target = picked ?? teleport.place {
-                        Marker(pickedName ?? teleport.placeName ?? "Here", coordinate: target)
-                    }
-                }
-                .onTapGesture { point in
-                    if let coordinate = map.convert(point, from: .local) {
-                        picked = coordinate
-                        pickedName = nil
-                        results = []
-                    }
-                }
-            }
-            .overlay(alignment: .top) { searchResults }
-            .safeAreaInset(edge: .bottom) { panel }
-            .navigationTitle("Teleport")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $search, prompt: "Search for a place")
-            .onSubmit(of: .search) { Task { await find() } }
-            .onChange(of: search) { if search.isEmpty { results = [] } }
-        }
-    }
-
-    @ViewBuilder private var searchResults: some View {
-        if !results.isEmpty {
-            List(results, id: \.self) { item in
-                Button {
-                    let coordinate = Self.coordinate(of: item)
-                    picked = coordinate
-                    pickedName = item.name
-                    results = []
-                    camera = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 4000, longitudinalMeters: 4000))
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name ?? "Place")
-                        if let address = Self.address(of: item) {
-                            Text(address).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .foregroundStyle(.primary)
-            }
-            .listStyle(.plain)
-            .frame(maxHeight: 280)
-        }
-    }
-
-    private var panel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            switch teleport.state {
-            case .active:
-                Label("This device is in \(teleport.placeName ?? coordinateText(teleport.place))", systemImage: "location.fill")
-                    .font(.headline)
-                Text("Every app sees this place. Keep LocalDevVPN on and don't close Nimbus in the app switcher, or this device is back on its real location.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .onTapGesture { teleport.dismissFailure() }
-            case .moving:
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Moving this device…")
-                }
-            case .off:
-                Text(picked == nil ? "Tap the map or search for a place." : (pickedName ?? coordinateText(picked)))
-                    .font(.headline)
-            }
-            if (picked ?? teleport.place) == CLLocationCoordinate2D(latitude: 0, longitude: 0) {
-                Text("Welcome to Null Island, where lost data ends up.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack {
-                if teleport.isActive {
-                    Button("Back to Real Location", role: .destructive) { teleport.stop() }
-                        .buttonStyle(.bordered)
-                }
-                Spacer()
-                if let picked, picked != teleport.place || !teleport.isActive {
-                    Button(teleport.isActive ? "Move Here" : "Teleport") {
-                        guard case .connected(let device) = model.connection else { return }
-                        teleport.go(to: picked, name: pickedName, udid: device.udid)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.isConnected || teleport.state == .moving)
-                }
-            }
-            if !model.isConnected {
-                Text("Turn on LocalDevVPN to teleport.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding()
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .padding(.horizontal)
-        .padding(.bottom, 8)
-    }
-
-    private static func coordinate(of item: MKMapItem) -> CLLocationCoordinate2D {
-        if #available(iOS 26, *) { return item.location.coordinate }
-        return item.placemark.coordinate
-    }
-
-    private static func address(of item: MKMapItem) -> String? {
-        if #available(iOS 26, *) { return item.address?.shortAddress }
-        return item.placemark.title
-    }
-
-    private func coordinateText(_ coordinate: CLLocationCoordinate2D?) -> String {
-        guard let coordinate else { return "" }
-        return String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
-    }
-
-    private func find() async {
-        let query = search.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return }
-        // Null Island: 0° N, 0° E, in the Atlantic. Mapmakers' joke about the place where
-        // locations end up when something sets them to zero by mistake.
-        if query.lowercased().replacingOccurrences(of: " ", with: "") == "nullisland" {
-            let island = CLLocationCoordinate2D(latitude: 0, longitude: 0)
-            results = []
-            picked = island
-            pickedName = "Null Island"
-            camera = .region(MKCoordinateRegion(center: island, latitudinalMeters: 2_000_000, longitudinalMeters: 2_000_000))
-            return
-        }
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = query
-        results = (try? await MKLocalSearch(request: request).start().mapItems) ?? []
-    }
-}
-
-extension CLLocationCoordinate2D: @retroactive Equatable {
-    public static func == (lhs: CLLocationCoordinate2D, rhs: CLLocationCoordinate2D) -> Bool {
-        lhs.latitude == rhs.latitude && lhs.longitude == rhs.longitude
     }
 }

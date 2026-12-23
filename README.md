@@ -28,6 +28,7 @@ It's an alternative to AltStore and SideStore, built to remove the parts that ge
   computer or a jailbreak. Nimbus holds the place through the developer service Xcode uses to test locations, which
   lasts while Nimbus runs: it keeps running in the background with the location arrow on, and the device is back on
   its real location when you close Nimbus or turn off LocalDevVPN. Some games block accounts that do this.
+  From there it can also travel: pick a second place and the device walks, bikes or drives there over real roads.
 - **No separate server.** No AltServer and no mail plug-in. One app does everything.
 - **Says when there's a new version.** Once a day the Mac app asks GitHub for the newest release and shows one line when
   there is one. That sends nothing about you or your apps, and you can turn it off in Settings.

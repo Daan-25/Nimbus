@@ -112,7 +112,7 @@ async fn dispatch(command: &str, args: &[String]) -> Result<()> {
             Ok(())
         }
         "jit" => crate::jit::enable(arg(0)?, arg(1)?).await,
-        "location" => crate::location::hold_until_stopped(arg(0)?, arg(1)?, arg(2)?).await,
+        "location" => crate::location::hold_until_stopped(arg(0)?, args.get(1..).unwrap_or_default()).await,
         "ddi" => ddi(arg(0)?, args.get(1).map(String::as_str)).await,
         #[cfg(target_os = "macos")]
         "setup-phone" => {
