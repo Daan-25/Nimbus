@@ -14,7 +14,7 @@ struct RefreshHistoryView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Text("\(record.date.formatted(date: .abbreviated, time: .shortened)) · \(cause(record))")
+                Text("\(record.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(.app))) · \(cause(record))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

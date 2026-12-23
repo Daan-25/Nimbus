@@ -43,3 +43,9 @@ func timeLeft(until date: Date) -> String {
     let days = hours / 24
     return days == 1 ? "1 day left" : "\(days) days left"
 }
+
+extension Locale {
+    /// Nimbus is in English, so dates and times in its sentences are too, but with the notation
+    /// of the user's region.
+    static let app = Locale(identifier: "en_\(Locale.current.region?.identifier ?? "US")")
+}

@@ -91,7 +91,9 @@ struct TeleportView: View {
     }
 
     private func show(_ coordinate: CLLocationCoordinate2D) {
-        camera = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 4000, longitudinalMeters: 4000))
+        withAnimation(.easeInOut(duration: 1.8)) {
+            camera = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 4000, longitudinalMeters: 4000))
+        }
     }
 
     /// Shows the whole way when a trip starts.
@@ -137,7 +139,7 @@ struct TeleportView: View {
             Label("\(trip.isPaused ? "Paused on the way" : trip.mode.progress) to \(trip.name ?? "your destination")", systemImage: trip.mode.symbol)
                 .font(.headline)
             ProgressView(value: trip.travelled, total: max(trip.path.length, 1))
-            Text("\(Measurement(value: trip.remaining, unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road))) left, about \(Duration.seconds(max(trip.timeLeft, 60)).formatted(.units(allowed: [.hours, .minutes], width: .wide)))")
+            Text("\(Measurement(value: trip.remaining, unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road).locale(.app))) left, about \(Duration.seconds(max(trip.timeLeft, 60)).formatted(.units(allowed: [.hours, .minutes], width: .wide).locale(.app)))")
                 .font(.footnote)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -155,11 +157,14 @@ struct TeleportView: View {
             case .active where teleport.trip != nil:
                 if let trip = teleport.trip { tripPanel(trip) }
             case .active:
-                Label("This device is in \(teleport.placeName ?? coordinateText(teleport.place))", systemImage: "location.fill")
+                Label("This device is at \(teleport.placeName ?? coordinateText(teleport.place))", systemImage: "location.fill")
                     .font(.headline)
-                Text("Every app sees this place. Keep LocalDevVPN on and don't close Nimbus in the app switcher, or this device is back on its real location.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                // Out of the way once there's something else to decide.
+                if newPlace == nil && !teleport.isFindingRoute {
+                    Text("Every app sees this place. Keep LocalDevVPN on and don't close Nimbus in the app switcher, or this device is back on its real location.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             case .failed(let message):
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
@@ -222,6 +227,7 @@ struct TeleportView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .padding(.horizontal)
