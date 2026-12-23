@@ -117,8 +117,9 @@ final class SpaceFlight {
         spin = max(abs(to.latitude - from.latitude), abs(remainder(to.longitude - from.longitude, 360)))
     }
 
-    /// Goes on by a moment. `hasMap` is whether the map has loaded what comes after the pictures.
-    func advance(by seconds: Double, hasHome: Bool, hasStation: Bool, hasMap: Bool) {
+    /// Goes on by a moment. `hasMap` is whether the map has loaded what comes after the pictures,
+    /// and `hasApproach` whether it can load what it comes by on the way down to the station.
+    func advance(by seconds: Double, hasHome: Bool, hasStation: Bool, hasMap: Bool, hasApproach: Bool) {
         let needs: [(moment: Double, isThere: Bool)]
         switch stage {
         case .ready:
@@ -127,7 +128,7 @@ final class SpaceFlight {
             if hasHome || waited > Self.patience { begin(.leaving) }
             return
         case .leaving:
-            needs = [(ascent.pan, hasMap)]
+            needs = [(ascent.pan, hasMap), (ascent.dive + 1.2, hasApproach)]
         case .returning:
             let (pan, length, _, end) = descent
             needs = [
@@ -241,6 +242,18 @@ final class SpaceFlight {
             gone: gone,
             next: [globe(goal), globe(between(from, goal, 0.5)), globe(from), climb(pan, from: home)]
         )
+    }
+
+    /// What the camera comes by on its way down to the station, each a quarter lower than the last.
+    var approach: [MapCamera] {
+        let (_, _, dive, end) = ascent
+        func camera(_ time: Double) -> MapCamera { leaving(time, departure.addingTimeInterval(time)).camera }
+        var cameras: [MapCamera] = []
+        for time in stride(from: dive, to: end, by: 0.02) {
+            let next = camera(time)
+            if next.distance < (cameras.last?.distance ?? 4_000_000) * 0.75 { cameras.append(next) }
+        }
+        return cameras + [camera(end)]
     }
 
     private func aboard(_ now: Date) -> Frame {
@@ -370,8 +383,8 @@ private final class MapPictures: UIView {
                     group.addTask {
                         // The scale of a map goes by its height.
                         distance < turning * 2
-                            ? (distance, await Self.take(center, from: distance * side / size.height, size: square, scale: scale))
-                            : (distance, await Self.take(center, from: distance, size: size, scale: scale))
+                            ? (distance, await Self.take(MapCamera(centerCoordinate: center, distance: distance * side / size.height), size: square, scale: scale))
+                            : (distance, await Self.take(MapCamera(centerCoordinate: center, distance: distance), size: size, scale: scale))
                     }
                 }
                 for _ in 0..<4 { takeNext() }
@@ -393,11 +406,12 @@ private final class MapPictures: UIView {
         isComplete = false
     }
 
-    private static func take(_ center: CLLocationCoordinate2D, from distance: Double, size: CGSize, scale: Double) async -> UIImage? {
+    @discardableResult
+    static func take(_ camera: MapCamera, size: CGSize, scale: Double) async -> UIImage? {
         let options = MKMapSnapshotter.Options()
         // Every picture of buildings in 3D leaves memory behind for good. From higher up there are none to see.
-        options.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: distance < 25_000 ? .flat : .realistic)
-        options.camera = MKMapCamera(lookingAtCenter: center, fromDistance: distance, pitch: 0, heading: 0)
+        options.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: camera.distance < 25_000 ? .flat : .realistic)
+        options.camera = MKMapCamera(camera)
         options.size = size
         options.traitCollection = UITraitCollection(displayScale: scale)
         return try? await MKMapSnapshotter(options: options).start().image
@@ -447,6 +461,9 @@ final class SpaceFlightView: UIView, MKMapViewDelegate {
     }()
     private let aboveHome = MapPictures()
     private let aboveStation = MapPictures()
+    /// Fetches the map around the station, and whether that's there.
+    private var fetching: Task<Void, Never>?
+    private var hasApproach = false
     private let station = UIView()
     private let picture = UIImageView()
     private let path = CALayer()
@@ -575,7 +592,7 @@ final class SpaceFlightView: UIView, MKMapViewDelegate {
         age += seconds
         still += seconds
 
-        flight.advance(by: seconds, hasHome: aboveHome.isComplete, hasStation: aboveStation.isComplete, hasMap: hasMap)
+        flight.advance(by: seconds, hasHome: aboveHome.isComplete, hasStation: aboveStation.isComplete, hasMap: hasMap, hasApproach: hasApproach)
         if flight.stage != stage { begin(flight.stage) }
         // One place at a time, and home comes last.
         if flight.stage == .returning, aboveStation.isComplete || !aboveStation.isLoading { loadHome() }
@@ -612,12 +629,29 @@ final class SpaceFlightView: UIView, MKMapViewDelegate {
         aboveHome.load(flight.home.centerCoordinate, from: flight.picturesOfHome, size: bounds.size, scale: sharpness)
     }
 
+    /// Fetches what the map needs on its way down to the station. The camera goes faster than the
+    /// map can load, and from some height it shows nothing but grey until it has caught up.
+    private func fetchApproach() {
+        let cameras = flight.approach, size = bounds.size, scale = traitCollection.displayScale
+        hasApproach = false
+        fetching = Task {
+            for camera in cameras {
+                guard !Task.isCancelled else { return }
+                await MapPictures.take(camera, size: size, scale: scale)
+            }
+            hasApproach = true
+        }
+    }
+
     private func begin(_ stage: SpaceFlight.Stage) {
         self.stage = stage
         makeRoom()
+        fetching?.cancel()
         switch stage {
         case .ready:
             loadHome()
+        case .leaving:
+            fetchApproach()
         case .returning where !flight.frame(at: .now).isAboveHome:
             aboveStation.load(
                 flight.parting, from: flight.picturesOfStation, turning: flight.turning, size: bounds.size, scale: sharpness
@@ -625,7 +659,7 @@ final class SpaceFlightView: UIView, MKMapViewDelegate {
         case .aboard:
             aboveHome.clear()
             aboveStation.clear()
-        case .leaving, .returning, .landed:
+        case .returning, .landed:
             break
         }
         if UIAccessibility.isReduceMotionEnabled, stage == .leaving || stage == .returning {
@@ -646,10 +680,7 @@ final class SpaceFlightView: UIView, MKMapViewDelegate {
         guard camera != last else { return }
         last = camera
         still = 0
-        map.camera = MKMapCamera(
-            lookingAtCenter: camera.centerCoordinate, fromDistance: camera.distance,
-            pitch: camera.pitch, heading: camera.heading
-        )
+        map.camera = MKMapCamera(camera)
     }
 
     private func placeStation(_ frame: SpaceFlight.Frame, _ now: Date) {
@@ -666,5 +697,11 @@ final class SpaceFlightView: UIView, MKMapViewDelegate {
         picture.transform = CGAffineTransform(scaleX: size, y: size)
         path.opacity = Float(smooth(closeness, 0.85, 1))
         CATransaction.commit()
+    }
+}
+
+private extension MKMapCamera {
+    convenience init(_ camera: MapCamera) {
+        self.init(lookingAtCenter: camera.centerCoordinate, fromDistance: camera.distance, pitch: camera.pitch, heading: camera.heading)
     }
 }
