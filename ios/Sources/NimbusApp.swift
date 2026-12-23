@@ -436,6 +436,12 @@ struct ContentView: View {
         @Bindable var model = model
         return Section {
             Toggle("Refresh apps automatically", isOn: $model.autoRefresh)
+            if let problem = model.backgroundProblem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            NavigationLink("Refresh History") { RefreshHistoryView() }
         } header: {
             Text("Automatic refresh")
         } footer: {

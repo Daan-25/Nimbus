@@ -11,26 +11,35 @@ enum BackgroundRefresh {
     /// Has to run before the app finishes launching.
     static func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: nil) { task in
-            Task { @MainActor in
-                let model = PhoneModel.shared
-                task.expirationHandler = {
-                    Task { @MainActor in model.cancel() }
-                }
-                let succeeded = await model.refreshInBackground()
+            let work = Task { @MainActor in
+                let succeeded = await PhoneModel.shared.refreshInBackground()
                 task.setTaskCompleted(success: succeeded)
+            }
+            task.expirationHandler = {
+                work.cancel()
+                Task { @MainActor in PhoneModel.shared.cancel() }
             }
         }
     }
 
-    /// Asks iOS to run the refresh at `date` or later; nil cancels it.
-    static func schedule(at date: Date?) {
+    /// Asks iOS to run the refresh at `date` or later; nil cancels it. Returns what's wrong when
+    /// iOS doesn't take it.
+    @discardableResult
+    static func schedule(at date: Date?) -> String? {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskID)
-        guard let date else { return }
+        guard let date else { return nil }
         // Signing and installing takes minutes, more than the short kind of task gets.
         let request = BGProcessingTaskRequest(identifier: taskID)
         request.requiresNetworkConnectivity = true
         request.earliestBeginDate = max(date, Date.now.addingTimeInterval(15 * 60))
-        try? BGTaskScheduler.shared.submit(request)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            return nil
+        } catch BGTaskScheduler.Error.unavailable {
+            return "iOS doesn't let Nimbus refresh in the background. Turn on Background App Refresh for Nimbus in the Settings app."
+        } catch {
+            return "iOS didn't accept the background refresh: \(error.localizedDescription)"
+        }
     }
 }
 

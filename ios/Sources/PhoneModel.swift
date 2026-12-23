@@ -122,9 +122,9 @@ final class PhoneModel {
     static let defaultAddress = "10.7.0.1"
     /// How long apps signed with a free Apple ID keep working.
     static let signatureLifetime: TimeInterval = 7 * 24 * 60 * 60
-    static let refreshWindow: TimeInterval = 2 * 24 * 60 * 60
+    static let refreshWindow = RefreshPlan.window
     /// Minimum time between automatic refreshes, so a problem can never cause a burst of sign-ins.
-    static let autoRefreshInterval: TimeInterval = 6 * 60 * 60
+    static let autoRefreshInterval = RefreshPlan.interval
 
     /// One model for the screen and for the background task.
     static let shared = PhoneModel()
@@ -212,6 +212,16 @@ final class PhoneModel {
     private var lastAutoRefresh: Date? = UserDefaults.standard.object(forKey: "lastAutoRefresh") as? Date {
         didSet { defaults.set(lastAutoRefresh, forKey: "lastAutoRefresh") }
     }
+    /// When Nimbus last looked in the background whether a refresh was due.
+    private var lastBackgroundLook: Date? = UserDefaults.standard.object(forKey: "lastBackgroundLook") as? Date {
+        didSet { defaults.set(lastBackgroundLook, forKey: "lastBackgroundLook") }
+    }
+    /// When a notification last asked the user to do something about a background refresh.
+    private var lastWarning: Date? = UserDefaults.standard.object(forKey: "lastWarning") as? Date {
+        didSet { defaults.set(lastWarning, forKey: "lastWarning") }
+    }
+    /// Why iOS won't refresh in the background, when it won't.
+    private(set) var backgroundProblem: String?
     /// Set while refreshing without anyone at the screen to answer a prompt.
     private var isAutomatic = false
 
@@ -390,6 +400,8 @@ final class PhoneModel {
     }
 
     func expiry(of app: LibraryApp) -> Date {
+        // For Nimbus itself there's no need to go by what should have happened.
+        if isNimbusItself(app), let own = OwnProfile.expiry { return own }
         let fromMac = app.expiresAt ?? app.installedAt.addingTimeInterval(Self.signatureLifetime)
         return max(fromMac, refreshedUntil[app.bundleID] ?? .distantPast)
     }
@@ -403,6 +415,13 @@ final class PhoneModel {
     func start() {
         guard !started else { return }
         started = true
+        RefreshHistory.settle(ownExpiry: OwnProfile.expiry)
+        // Refreshing Nimbus notes the new date before it's sure. If that went wrong, put it
+        // right, for the Mac too.
+        if let id = Bundle.main.bundleIdentifier, let own = OwnProfile.expiry,
+           let noted = refreshedUntil[id], abs(noted.timeIntervalSince(own)) > 60 {
+            refreshedUntil[id] = own
+        }
         if rememberPassword, let saved = Keychain.password(for: normalizedAppleID) {
             password = saved
         }
@@ -419,6 +438,8 @@ final class PhoneModel {
         Library.takeInHandoff()
         library = Library.load()
         dropSupersededLocalApps()
+        // Already now, so it's planned when the device can't be reached, too.
+        scheduleNextRefresh()
 
         guard hasPairingFile else {
             connection = .noPairingFile
@@ -446,7 +467,7 @@ final class PhoneModel {
             }
             if refreshIfDue, canAutoRefresh {
                 lastAutoRefresh = .now
-                refreshAll()
+                Task { await run(allRefreshJobs, automatic: false, trigger: .opened) }
             }
         } catch {
             connection = .unreachable
@@ -511,11 +532,11 @@ final class PhoneModel {
     // MARK: Refreshing
 
     func refreshAll() {
-        Task { await run(allRefreshJobs, automatic: false) }
+        Task { await run(allRefreshJobs, automatic: false, trigger: .button) }
     }
 
     func refresh(_ apps: [LibraryApp]) {
-        Task { await run(jobs(for: apps), automatic: false) }
+        Task { await run(jobs(for: apps), automatic: false, trigger: .button) }
     }
 
     private func jobs(for apps: [LibraryApp]) -> [Job] {
@@ -1089,6 +1110,9 @@ final class PhoneModel {
     /// Every app is refreshed at once, so it takes a single sign-in.
     private var canAutoRefresh: Bool {
         guard autoRefresh, hasCredentials, isConnected, !isBusy, isRefreshDue else { return false }
+        // iOS also sets up the screen when it wakes Nimbus in the background. That refresh is
+        // refreshInBackground's, which doesn't wait for answers nobody gives.
+        guard UIApplication.shared.applicationState != .background else { return false }
         if let last = lastAutoRefresh, Date.now.timeIntervalSince(last) < Self.autoRefreshInterval { return false }
         return true
     }
@@ -1097,10 +1121,12 @@ final class PhoneModel {
     private func scheduleNextRefresh() {
         guard autoRefresh, let nextExpiry else {
             BackgroundRefresh.schedule(at: nil)
+            backgroundProblem = nil
             Notifier.scheduleExpiryWarning(for: nil)
             return
         }
-        BackgroundRefresh.schedule(at: nextExpiry.addingTimeInterval(-Self.refreshWindow))
+        backgroundProblem = BackgroundRefresh.schedule(at: RefreshPlan.nextLook(
+            expiry: nextExpiry, lastRefresh: lastAutoRefresh, lastLook: lastBackgroundLook, now: .now))
         Notifier.scheduleExpiryWarning(for: nextExpiry)
     }
 
@@ -1108,21 +1134,55 @@ final class PhoneModel {
     /// to do or the refresh worked.
     func refreshInBackground() async -> Bool {
         start()
-        await check(refreshIfDue: false)
+        lastBackgroundLook = .now
         defer { scheduleNextRefresh() }
-        guard autoRefresh, isRefreshDue else { return true }
-        if let last = lastAutoRefresh, Date.now.timeIntervalSince(last) < Self.autoRefreshInterval { return true }
+        // Something can be under way already, from the screen iOS set up. What it finds counts.
+        while (isChecking || isBusy) && !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        if !Task.isCancelled { await check(refreshIfDue: false) }
+
+        func note(_ outcome: RefreshRecord.Outcome, _ detail: String) {
+            RefreshHistory.add(RefreshRecord(trigger: .background, outcome: outcome, detail: detail))
+        }
+        // iOS took its time back. Starting something now would only be cut off.
+        guard !Task.isCancelled else {
+            note(.failed, "iOS stopped Nimbus before it could look.")
+            return false
+        }
+        guard autoRefresh, let nextExpiry else {
+            note(.nothingDue, "Nimbus has no apps to refresh.")
+            return true
+        }
+        guard isRefreshDue else {
+            note(.nothingDue, "The first app expires \(nextExpiry.formatted(date: .abbreviated, time: .shortened))."
+                + (isConnected ? "" : " LocalDevVPN was off."))
+            return true
+        }
+        if let last = lastAutoRefresh, Date.now.timeIntervalSince(last) < Self.autoRefreshInterval {
+            note(.nothingDue, "Nimbus tried a short while ago.")
+            return true
+        }
         guard hasCredentials else {
-            Notifier.send(title: "Your apps expire soon", body: "Open Nimbus and turn on Remember password, so it can refresh them on its own.")
+            note(.failed, "Nimbus doesn't have your password. Turn on Remember password.")
+            warn("Open Nimbus and turn on Remember password, so it can refresh them on its own.")
             return false
         }
         guard isConnected else {
-            Notifier.send(title: "Your apps expire soon", body: "Turn on LocalDevVPN and open Nimbus to refresh them.")
+            note(.failed, "Nimbus couldn't reach this device. Was LocalDevVPN on?")
+            warn("Turn on LocalDevVPN and open Nimbus to refresh them.")
             return false
         }
         lastAutoRefresh = .now
-        await run(allRefreshJobs, automatic: true)
+        await run(allRefreshJobs, automatic: true, trigger: .background)
         return phase == .done
+    }
+
+    /// Asks the user for help with a refresh that's due, at most about once a day.
+    private func warn(_ body: String) {
+        if let lastWarning, Date.now.timeIntervalSince(lastWarning) < 20 * 60 * 60 { return }
+        lastWarning = .now
+        Notifier.send(title: "Your apps expire soon", body: body)
     }
 
     /// Runs when the Refresh All Apps action in Shortcuts does. Returns whether it worked and
@@ -1152,13 +1212,14 @@ final class PhoneModel {
             }
         }
         lastAutoRefresh = .now
-        await run(allRefreshJobs, automatic: true)
+        await run(allRefreshJobs, automatic: true, trigger: .shortcut)
         return (phase == .done, status)
     }
 
     // MARK: Running the engine
 
-    private func run(_ jobs: [Job], automatic: Bool) async {
+    /// With a `trigger`, the run is a refresh and goes into the history.
+    private func run(_ jobs: [Job], automatic: Bool, trigger: RefreshRecord.Trigger? = nil) async {
         guard !isBusy, !jobs.isEmpty else { return }
         guard hasCredentials else {
             return fail("Enter your Apple ID and password first.")
@@ -1179,6 +1240,14 @@ final class PhoneModel {
         UIApplication.shared.isIdleTimerDisabled = true
         backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
             Task { @MainActor in self?.endBackgroundTask() }
+        }
+
+        var record: UUID?
+        if let trigger {
+            let includesNimbus = jobs.contains { isNimbusItself($0.existing) }
+            let started = RefreshRecord(trigger: trigger, ownExpiry: includesNimbus ? OwnProfile.expiry : nil)
+            RefreshHistory.add(started)
+            record = started.id
         }
 
         let request: [String: Any] = [
@@ -1205,6 +1274,9 @@ final class PhoneModel {
                 phase = .idle
                 status = "Cancelled."
             }
+        }
+        if let record {
+            RefreshHistory.finish(record, phase == .done ? .refreshed : .failed, status)
         }
         if isAutomatic {
             isAutomatic = false
