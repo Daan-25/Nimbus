@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct NimbusApp: App {
     @State private var model = AppModel()
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
     var body: some Scene {
         Window("Nimbus", id: "main") {
@@ -22,19 +23,36 @@ struct NimbusApp: App {
             MenuBarContent()
                 .environment(model)
         } label: {
-            MenuBarLabel()
+            MenuBarLabel(delegate: delegate)
                 .environment(model)
         }
     }
 }
 
+/// Takes the files that Finder opens with Nimbus, also while there's no window.
+@MainActor
+@Observable
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var opened: [URL] = []
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        opened += urls.filter(\.isFileURL)
+    }
+}
+
 private struct MenuBarLabel: View {
+    let delegate: AppDelegate
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Image(nsImage: Self.icon(busy: model.isBusy))
             .task { model.start() }
+            .onChange(of: delegate.opened, initial: true) {
+                guard !delegate.opened.isEmpty else { return }
+                model.open(delegate.opened)
+                delegate.opened = []
+            }
             .onChange(of: model.attentionRequests) {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)

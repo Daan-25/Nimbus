@@ -69,6 +69,16 @@ struct ContentView: View {
                 if access { url.stopAccessingSecurityScopedResource() }
             }
         }
+        .alert(
+            "Install \(model.openedApp?.name ?? "this app")?",
+            isPresented: Binding(get: { model.openedApp != nil }, set: { if !$0 { model.openedApp = nil } }),
+            presenting: model.openedApp
+        ) { app in
+            Button("Install") { model.add(app.url) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("It goes on \(model.selectedDevice?.name ?? "your device").")
+        }
         .sheet(isPresented: Binding(get: { model.twoFactor != nil }, set: { if !$0 && model.twoFactor != nil { model.cancel() } })) {
             if let request = model.twoFactor { TwoFactorSheet(request: request) }
         }
@@ -442,6 +452,7 @@ private struct UpdateNotice: View {
 
 private struct RefreshSettings: View {
     @Environment(AppModel.self) private var model
+    @State private var opensIPAs = false
 
     var body: some View {
         @Bindable var model = model
@@ -457,6 +468,18 @@ private struct RefreshSettings: View {
                     .foregroundStyle(.secondary)
             }
             Section {
+                Toggle("Open .ipa files with Nimbus", isOn: Binding(get: { opensIPAs }, set: { on in
+                    Task {
+                        await IPAFiles.openWithNimbus(on)
+                        opensIPAs = IPAFiles.openWithNimbus
+                    }
+                }))
+            } footer: {
+                Text("When you double-click one in Finder, Nimbus asks whether to install it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section {
                 Toggle("Check for new versions of Nimbus", isOn: $model.checksForUpdates)
             } footer: {
                 Text("Once a day, Nimbus asks GitHub for the newest version. That sends nothing about you or your apps.")
@@ -465,6 +488,8 @@ private struct RefreshSettings: View {
             }
         }
         .formStyle(.grouped)
+        // Finder can change this too.
+        .onAppear { opensIPAs = IPAFiles.openWithNimbus }
     }
 }
 

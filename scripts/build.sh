@@ -52,6 +52,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
+    <!-- Lets Finder open .ipa files with Nimbus. macOS has an app of its own for them, which stays
+         the first choice until you change that in the settings of Nimbus. -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>iOS app</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>com.apple.itunes.ipa</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

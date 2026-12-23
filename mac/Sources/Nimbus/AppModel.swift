@@ -134,6 +134,16 @@ final class AppModel {
     var phoneManagedApps: [String: Date] = [:]
     private var started = false
 
+    /// Files opened with Nimbus from Finder, until they've been asked about.
+    private var filesToOpen: [URL] = []
+    /// The opened app the window is asking about.
+    var openedApp: OpenedApp?
+
+    struct OpenedApp {
+        let url: URL
+        let name: String
+    }
+
     private struct Job {
         let ipaFile: String
         let name: String
@@ -360,6 +370,36 @@ final class AppModel {
     func installPhoneApp() {
         guard let url = Self.phoneAppIPA else { return }
         add(url, isPhoneApp: true)
+    }
+
+    /// Asks whether to install .ipa files that were opened with Nimbus, one after the other.
+    func open(_ urls: [URL]) {
+        attentionRequests += 1
+        let isWaiting = !filesToOpen.isEmpty
+        filesToOpen += urls
+        guard !isWaiting else { return }
+        Task {
+            while let url = filesToOpen.first {
+                await askAbout(url)
+                filesToOpen.removeFirst()
+            }
+        }
+    }
+
+    private func askAbout(_ url: URL) async {
+        // Opening a file can start Nimbus, which then still has to find the device.
+        let start = Date.now
+        while isBusy || (selectedDevice == nil && Date.now.timeIntervalSince(start) < 20) {
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        guard selectedDevice != nil else { return fail("Connect your iPhone or iPad first.") }
+        guard hasCredentials else { return fail("Enter your Apple ID and password first.") }
+        guard let info = IPAInfo.read(url) else {
+            return fail("\(url.lastPathComponent) isn't a valid app (.ipa) file.")
+        }
+        openedApp = OpenedApp(url: url, name: info.name)
+        attentionRequests += 1
+        while openedApp != nil { try? await Task.sleep(for: .milliseconds(300)) }
     }
 
     func add(_ url: URL, isPhoneApp: Bool = false) {
