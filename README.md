@@ -127,8 +127,9 @@ that's installed. Archiving an app copies its data off the device and removes th
 it again and copies the data back. Nimbus keeps each app as it was signed, so restoring takes no sign-in
 while that signature is good, which is seven days. Refresh signs archived apps again without installing them, so their copies stay good. Tapping an archived app on
 the iPhone puts it back and opens it; when all three slots are in use, Nimbus first archives the app it
-opened or put back longest ago, preferring apps whose data archiving fully keeps. It reaches an app's own
-Documents and Library folders.
+opened or put back longest ago, preferring apps whose data archiving fully keeps. Swiping an archived app
+left on the iPhone removes it, along with the data that was kept. Archiving reaches an app's own Documents
+and Library folders.
 Data an app shares with its extensions through an app group isn't saved, and neither is anything in iCloud
 or the Keychain.
 

@@ -795,6 +795,17 @@ final class PhoneModel {
         }
     }
 
+    /// Deletes an archived app: its .ipa file and the data that was kept.
+    func removeFromArchive(_ app: LibraryApp) {
+        // It can have gone back on the device while the question was on screen.
+        guard !isBusy, archivedApps.contains(where: { $0.bundleID == app.bundleID }) else { return }
+        forget(app.bundleID)
+        dataToRestore.remove(app.bundleID)
+        scheduleNextRefresh()
+        phase = .done
+        status = "\(app.name) is removed from the archive."
+    }
+
     /// Removes everything Nimbus has of an app that's no longer on the device. An app from the
     /// Mac stays in the Mac's list, but doesn't show here without its .ipa file.
     private func forget(_ bundleID: String) {

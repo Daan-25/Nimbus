@@ -27,6 +27,7 @@ struct ContentView: View {
     @State private var removing: DeviceApp?
     /// The app the user is about to archive.
     @State private var archiving: LibraryApp?
+    @State private var removingArchived: LibraryApp?
     /// The app whose tweaks are shown.
     @State private var tweaking: LibraryApp?
     @State private var showLog = false
@@ -140,6 +141,18 @@ struct ContentView: View {
             }
         } message: {
             Text("The app and its data are deleted.")
+        }
+        .confirmationDialog(
+            "Remove \(removingArchived?.name ?? "this app") from the archive?",
+            isPresented: Binding(get: { removingArchived != nil }, set: { if !$0 { removingArchived = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Remove", role: .destructive) {
+                if let app = removingArchived { model.removeFromArchive(app) }
+                removingArchived = nil
+            }
+        } message: {
+            Text("The app and the data Nimbus kept are deleted for good.")
         }
         .onChange(of: scenePhase) {
             if scenePhase == .active { Task { await model.check() } }
@@ -358,14 +371,18 @@ struct ContentView: View {
                         .disabled(model.isBusy || !model.isConnected)
                 }
                 .padding(.vertical, 4)
-                
                 .contentShape(Rectangle())
                 .onTapGesture { if !model.isBusy && model.isConnected { model.open(app) } }
+                // Only touches files of Nimbus itself, so this works without a connection too.
+                .swipeActions {
+                    Button("Remove", systemImage: "trash", role: .destructive) { removingArchived = app }
+                        .disabled(model.isBusy)
+                }
             }
         } header: {
             Text("In the archive")
         } footer: {
-            Text("Archived apps don't take up a slot. Opening one puts it back with its data, and archives the app you used least when all slots are in use.")
+            Text("Archived apps don't take up a slot. Opening one puts it back with its data, and archives the app you used least when all slots are in use. Swipe one left to remove it.")
         }
     }
 
