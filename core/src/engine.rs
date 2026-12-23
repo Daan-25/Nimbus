@@ -125,7 +125,9 @@ async fn dispatch(command: &str, args: &[String]) -> Result<()> {
         #[cfg(target_os = "macos")]
         "open" => {
             let mut tunnel = device::tunnel_for(Some(arg(0)?)).await?;
-            let pid = tunnel.launch(arg(1)?, false).await?;
+            // "fresh" quits a running copy first.
+            let fresh = args.get(2).is_some_and(|word| word == "fresh");
+            let pid = tunnel.launch(arg(1)?, fresh).await?;
             io::emit(json!({ "event": "opened", "pid": pid }));
             Ok(())
         }
