@@ -28,6 +28,7 @@ use idevice::{
 use isideload::util::device::IdeviceInfo;
 use rootcause::Report;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
@@ -335,6 +336,26 @@ pub async fn list() -> Result<Vec<Value>> {
         list.push(json!({ "udid": device.udid, "name": name, "connection": connection }));
     }
     Ok(list)
+}
+
+/// The bundle ID of every app on the device. Unlike the list of apps, this has the ones iOS has
+/// offloaded: it took those off to save space and kept their data.
+pub async fn every_bundle_id(
+    client: &mut InstallationProxyClient,
+) -> Result<HashSet<String>, IdeviceError> {
+    let mut options = plist::Dictionary::new();
+    options.insert("ApplicationType".into(), "Any".into());
+    options.insert("ShowPlaceholders".into(), true.into());
+    options.insert(
+        "ReturnAttributes".into(),
+        plist::Value::Array(vec!["CFBundleIdentifier".into()]),
+    );
+    let apps = client.browse(Some(options.into())).await?;
+    Ok(apps
+        .iter()
+        .filter_map(|app| app.as_dictionary()?.get("CFBundleIdentifier")?.as_string())
+        .map(str::to_string)
+        .collect())
 }
 
 /// The device with this UDID as usbmuxd on this Mac sees it.

@@ -8,12 +8,14 @@ use crate::{client_info, device, io};
 use anyhow::{Result, anyhow};
 use idevice::{
     IdeviceError, IdeviceService,
-    afc::{AfcClient, opcode::AfcFopenMode},
+    afc::{AfcClient, errors::AfcError, opcode::AfcFopenMode},
     house_arrest::HouseArrestClient,
+    installation_proxy::InstallationProxyClient,
     provider::{IdeviceProvider, UsbmuxdProvider},
     remote_pairing::{RemotePairingLockdownService, RpPairingFile},
 };
 use serde_json::json;
+use std::collections::HashSet;
 use std::time::Duration;
 
 const PAIRING_FILE: &str = "/Documents/rp_pairing.plist";
@@ -29,6 +31,10 @@ const DDI_MANIFEST: &str = "BuildManifest.plist";
 const REFRESHED_FILE: &str = "/Documents/refreshed.json";
 /// Written by Nimbus on the device: the apps it installed itself from .ipa files.
 const LOCAL_LIBRARY_FILE: &str = "/Documents/local-library.json";
+/// Where Nimbus on the device keeps the data of the apps it archived, in a folder for each.
+const ARCHIVE_FOLDER: &str = "/Library/Application Support/Nimbus/Archive";
+/// Where Nimbus on the device keeps each app as it signed it, as <bundle ID>.app.
+const SIGNED_FOLDER: &str = "/Library/Application Support/Nimbus/Signed";
 /// The lockdown pairing file of earlier versions, which devices no longer accept from themselves.
 const OLD_PAIRING_FILE: &str = "/Documents/pairing.plist";
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -123,22 +129,81 @@ struct SyncFile {
     name: String,
 }
 
+impl SyncRequest {
+    /// Leaves out the apps that aren't among these, and their files.
+    fn keep(&mut self, bundle_ids: &HashSet<String>) -> Result<()> {
+        let mut apps: Vec<serde_json::Value> = serde_json::from_str(&self.library)?;
+        apps.retain(|app| {
+            app["bundleID"]
+                .as_str()
+                .is_some_and(|id| bundle_ids.contains(id))
+        });
+        self.files.retain(|file| {
+            apps.iter().any(|app| {
+                let tweaks = app["tweaks"].as_array().into_iter().flatten();
+                tweaks
+                    .chain([&app["ipaFile"]])
+                    .any(|name| name == file.name.as_str())
+            })
+        });
+        self.library = serde_json::to_string(&apps)?;
+        Ok(())
+    }
+}
+
+/// The apps Nimbus on the device can do something with: those on it, and those it archived.
+/// `container` is Nimbus's own folder there.
+async fn apps_in_use(
+    provider: &UsbmuxdProvider,
+    nimbus: &str,
+    container: &mut AfcClient,
+) -> Result<HashSet<String>> {
+    let mut client = InstallationProxyClient::connect(provider as &dyn IdeviceProvider).await?;
+    let mut apps = device::every_bundle_id(&mut client).await?;
+    if !apps.contains(nimbus) {
+        return Err(anyhow!("The list of apps isn't complete."));
+    }
+    match container.list_dir(ARCHIVE_FOLDER).await {
+        Ok(archived) => apps.extend(archived),
+        // It hasn't archived anything yet.
+        Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(apps)
+}
+
 /// Copies the apps this Mac installed to Nimbus on the device, so it can refresh them itself.
 /// Reads which ones from a request, the way `install` does.
 pub async fn sync_phone(udid: &str, bundle_id: &str) -> Result<()> {
     use anyhow::Context;
     use std::io::Read;
 
-    let request: SyncRequest =
+    let mut request: SyncRequest =
         serde_json::from_value(io::read_reply()?).context("Invalid sync request")?;
     let provider = device::usb_provider(udid).await?;
+    // All of Nimbus's folder, not just its documents, as that also says what it archived.
     let mut documents = HouseArrestClient::connect(&provider as &dyn IdeviceProvider)
         .await
         .map_err(|e| anyhow!("Can't reach the apps on your device: {e}"))?
-        .vend_documents(bundle_id)
+        .vend_container(bundle_id)
         .await
         .map_err(|e| anyhow!("Can't open Nimbus on your device. Is it installed? ({e})"))?;
     let failed = |e: IdeviceError| anyhow!("Couldn't send a file to your device: {e}");
+
+    // An app that was removed doesn't need to take up space there. When the device doesn't say
+    // what's on it, it gets everything.
+    if let Ok(apps) = apps_in_use(&provider, bundle_id, &mut documents).await {
+        request.keep(&apps).context("Invalid sync request")?;
+        // Neither does the copy Nimbus on the device made when it signed the app.
+        let before = read_json(&mut documents, LIBRARY_FILE).await;
+        for app in before.iter().filter_map(|list| list.as_array()).flatten() {
+            if let Some(id) = app["bundleID"].as_str().filter(|id| !apps.contains(*id)) {
+                let _ = documents
+                    .remove_all(format!("{SIGNED_FOLDER}/{id}.app"))
+                    .await;
+            }
+        }
+    }
 
     let _ = documents.mk_dir(IPA_FOLDER).await;
     let existing = documents.list_dir(IPA_FOLDER).await.unwrap_or_default();
@@ -319,4 +384,41 @@ pub async fn crash_log(udid: &str, name: &str) -> Result<()> {
         "text": String::from_utf8_lossy(&text),
     }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_app_is_left_out_with_its_files() {
+        let file = |name: &str| SyncFile {
+            path: name.into(),
+            name: name.into(),
+        };
+        let mut request = SyncRequest {
+            library: json!([
+                { "bundleID": "app.there", "ipaFile": "there.ipa", "expiresAt": "2026-12-30T10:00:00Z" },
+                { "bundleID": "app.removed", "ipaFile": "removed.ipa", "tweaks": ["tweak-removed"] },
+                { "bundleID": "app.archived", "ipaFile": "archived.ipa", "tweaks": ["tweak-archived"] },
+            ])
+            .to_string(),
+            files: ["there.ipa", "removed.ipa", "tweak-removed", "archived.ipa", "tweak-archived"]
+                .map(file)
+                .into(),
+        };
+        let in_use = ["app.there", "app.archived", "app.from-the-store"].map(String::from);
+        request.keep(&in_use.into()).unwrap();
+
+        let library: serde_json::Value = serde_json::from_str(&request.library).unwrap();
+        assert_eq!(library.as_array().unwrap().len(), 2);
+        assert_eq!(library[0]["expiresAt"], "2026-12-30T10:00:00Z");
+        assert_eq!(library[1]["bundleID"], "app.archived");
+        let names: Vec<_> = request
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(names, ["there.ipa", "archived.ipa", "tweak-archived"]);
+    }
 }

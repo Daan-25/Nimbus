@@ -49,7 +49,7 @@ pub async fn backup(udid: &str, bundle_id: &str, folder: &str) -> Result<()> {
     let mut link = device::link_for(Some(udid)).await?;
     let (files, bytes) = backup_with(&mut link, bundle_id, Path::new(folder)).await?;
     io::emit(
-        json!({ "event": "backed_up", "bundle_id": bundle_id, "files": files, "bytes": bytes }),
+        json!({ "event": "backed_up", "bundle_id": bundle_id, "file_count": files, "bytes": bytes }),
     );
     Ok(())
 }
@@ -127,7 +127,7 @@ pub async fn restore(udid: &str, bundle_id: &str, folder: &str) -> Result<()> {
     let mut link = device::link_for(Some(udid)).await?;
     let (files, bytes) = restore_with(&mut link, bundle_id, Path::new(folder)).await?;
     io::emit(
-        json!({ "event": "restored", "bundle_id": bundle_id, "files": files, "bytes": bytes }),
+        json!({ "event": "restored", "bundle_id": bundle_id, "file_count": files, "bytes": bytes }),
     );
     Ok(())
 }
@@ -208,7 +208,7 @@ pub async fn archive(udid: &str, bundle_id: &str, folder: &str) -> Result<()> {
     let mut link = device::link_for(Some(udid)).await?;
     let (files, bytes) = archive_with(&mut link, bundle_id, folder).await?;
     io::emit(
-        json!({ "event": "archived", "bundle_id": bundle_id, "files": files, "bytes": bytes }),
+        json!({ "event": "archived", "bundle_id": bundle_id, "file_count": files, "bytes": bytes }),
     );
     Ok(())
 }
@@ -236,7 +236,7 @@ pub async fn unarchive(udid: &str, bundle_id: &str, folder: &str, cache: &str) -
     let mut link = device::link_for(Some(udid)).await?;
     let (files, bytes) = unarchive_with(&mut link, bundle_id, folder, &app).await?;
     io::emit(
-        json!({ "event": "unarchived", "bundle_id": bundle_id, "files": files, "bytes": bytes }),
+        json!({ "event": "unarchived", "bundle_id": bundle_id, "file_count": files, "bytes": bytes }),
     );
     Ok(())
 }

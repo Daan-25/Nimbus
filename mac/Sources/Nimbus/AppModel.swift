@@ -590,6 +590,7 @@ final class AppModel {
                 _ = try await Helper.runOnce(["archive", udid, app.bundleID, Library.archiveFolder.path])
                 phase = .done
                 status = "\(app.name) is archived. Its data is kept on this Mac, and its slot is free."
+                syncPhone(udid: udid, then: status, sound: false)
             } catch {
                 fail(error.localizedDescription)
             }
@@ -612,6 +613,11 @@ final class AppModel {
                 _ = try await Helper.runOnce(["unarchive", udid, app.bundleID, Library.archiveFolder.path, Library.signedFolder.path])
                 phase = .done
                 status = "\(app.name) is back, with its data."
+                if let index = library.firstIndex(where: { $0.id == app.id }) {
+                    library[index].expiresAt = expiry(of: app)
+                    library[index].installedAt = .now
+                }
+                syncPhone(udid: udid, then: status, sound: false)
                 await refreshDeviceApps()
             } catch {
                 // No signed copy that's still good: sign it again, then put the data back.
@@ -642,11 +648,12 @@ final class AppModel {
         Task {
             do {
                 _ = try await Helper.runOnce(["uninstall", udid, bundleID])
-                if let app = library.first(where: { $0.bundleID == bundleID && $0.deviceUDID == udid }) {
-                    forget(app)
-                }
                 phase = .done
                 status = "\(name) is removed."
+                if let app = library.first(where: { $0.bundleID == bundleID && $0.deviceUDID == udid }) {
+                    forget(app)
+                    syncPhone(udid: udid, then: status, sound: false)
+                }
             } catch {
                 fail(error.localizedDescription)
             }
@@ -918,10 +925,11 @@ final class AppModel {
     }
 
     /// Copies the apps this Mac installed on a device to Nimbus on that device, so it can
-    /// refresh them without the Mac. Returns false when there's nothing to do.
+    /// refresh them without the Mac, and shows the right ones when it can't look for itself.
+    /// Apps that aren't on the device are left out. Returns false when there's nothing to do.
     /// `finalStatus` is shown once the copy is done, or when it fails, since what came before worked.
     @discardableResult
-    private func syncPhone(udid: String, then finalStatus: String) -> Bool {
+    private func syncPhone(udid: String, then finalStatus: String, sound: Bool = true) -> Bool {
         let apps = library.filter { $0.deviceUDID == udid }
         guard let phoneApp = apps.first(where: { isPhoneApp($0) }) else { return false }
 
@@ -945,7 +953,7 @@ final class AppModel {
                 self.phase = .done
                 self.progress = 1
                 self.status = finalStatus
-                NSSound(named: "Glass")?.play()
+                if sound { NSSound(named: "Glass")?.play() }
             }
             try helper.start(
                 onEvent: { [weak self] event in

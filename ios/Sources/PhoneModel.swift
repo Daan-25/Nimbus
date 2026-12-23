@@ -31,6 +31,11 @@ enum Library {
     /// Home-screen icons of apps, as <bundle ID>.png.
     static let icons = support.appendingPathComponent("Icons", isDirectory: true)
 
+    /// When the Mac last wrote its list here.
+    static var written: Date? {
+        (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+    }
+
     static func load() -> [LibraryApp] {
         guard let data = try? Data(contentsOf: file) else { return [] }
         let decoder = JSONDecoder()
@@ -142,6 +147,12 @@ final class PhoneModel {
     /// The steps of the last connection test; nil until one ran.
     var diagnosis: [String]?
     var isDiagnosing = false
+    /// Since when apps have been missing from the device that Nimbus still keeps something of.
+    private var missingSince = UserDefaults.standard.dictionary(forKey: "missingSince") as? [String: Date] ?? [:] {
+        didSet { if missingSince != oldValue { defaults.set(missingSince, forKey: "missingSince") } }
+    }
+    /// When the Mac wrote the list that `library` holds.
+    private var listWritten: Date?
 
     var address = UserDefaults.standard.string(forKey: "deviceAddress") ?? PhoneModel.defaultAddress {
         didSet { defaults.set(address, forKey: "deviceAddress") }
@@ -359,21 +370,27 @@ final class PhoneModel {
         refreshableApps.filter { isActive($0.bundleID) }
     }
 
+    /// Whether an app is on the device. When Nimbus can't look, with LocalDevVPN off, it goes
+    /// by the last time it could, and by what was installed since.
+    private func isOnDevice(_ app: LibraryApp) -> Bool {
+        if let deviceApps { return deviceApps.contains { $0.bundleId == app.bundleID } }
+        if let since = missingSince[app.bundleID] { return app.installedAt > since }
+        return !Library.isArchived(app.bundleID)
+    }
+
     /// Apps Nimbus can refresh: known, with their IPA here, and still on the device.
     var refreshableApps: [LibraryApp] {
         knownApps
             .filter { FileManager.default.fileExists(atPath: $0.ipaURL.path) }
-            .filter { app in deviceApps?.contains { $0.bundleId == app.bundleID } ?? true }
+            .filter(isOnDevice)
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// Apps that are off the device with their data kept here, ready to put back.
     var archivedApps: [LibraryApp] {
-        guard let deviceApps else { return [] }
-        return knownApps
+        knownApps
             .filter { FileManager.default.fileExists(atPath: $0.ipaURL.path) }
-            .filter { app in !deviceApps.contains { $0.bundleId == app.bundleID } }
-            .filter { FileManager.default.fileExists(atPath: Library.archive.appendingPathComponent($0.bundleID).path) }
+            .filter { !isOnDevice($0) && Library.isArchived($0.bundleID) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -415,6 +432,7 @@ final class PhoneModel {
     func start() {
         guard !started else { return }
         started = true
+        Library.deleteUnpacked()
         RefreshHistory.settle(ownExpiry: OwnProfile.expiry)
         // Refreshing Nimbus notes the new date before it's sure. If that went wrong, put it
         // right, for the Mac too.
@@ -436,6 +454,7 @@ final class PhoneModel {
         defer { isChecking = false }
 
         Library.takeInHandoff()
+        listWritten = Library.written
         library = Library.load()
         dropSupersededLocalApps()
         // Already now, so it's planned when the device can't be reached, too.
@@ -460,6 +479,7 @@ final class PhoneModel {
             connection = .connected(device)
             deviceApps = try await Engine.runOnce("apps", args: [device.udid]).apps ?? []
             error = nil
+            await cleanUpAfterRemovedApps(udid: device.udid)
             await fetchMissingIcons(udid: device.udid)
             scheduleNextRefresh()
             if Date.now.timeIntervalSince(lastSourcesReload) > Self.autoRefreshInterval {
@@ -472,6 +492,16 @@ final class PhoneModel {
         } catch {
             connection = .unreachable
             self.error = error.localizedDescription
+        }
+    }
+
+    /// The Mac can add or remove an app while Nimbus is open here. This keeps the list up to date.
+    func followMac() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(2))
+            // A list from just now may not be complete yet.
+            guard let written = Library.written, written != listWritten, written.timeIntervalSinceNow < -1 else { continue }
+            await check(refreshIfDue: false)
         }
     }
 
@@ -755,12 +785,7 @@ final class PhoneModel {
         Task {
             do {
                 _ = try await Engine.runOnce("uninstall", args: [device.udid, bundleID])
-                for app in localLibrary where app.bundleID == bundleID {
-                    Library.deleteIPA(app.ipaFile)
-                    app.tweaks?.forEach(Library.deleteIPA)
-                }
-                localLibrary.removeAll { $0.bundleID == bundleID }
-                refreshedUntil[bundleID] = nil
+                forget(bundleID)
                 phase = .done
                 status = "\(name) is removed."
             } catch {
@@ -768,6 +793,42 @@ final class PhoneModel {
             }
             await check(refreshIfDue: false)
         }
+    }
+
+    /// Removes everything Nimbus has of an app that's no longer on the device. An app from the
+    /// Mac stays in the Mac's list, but doesn't show here without its .ipa file.
+    private func forget(_ bundleID: String) {
+        for app in library + localLibrary where app.bundleID == bundleID {
+            Library.deleteIPA(app.ipaFile)
+            app.tweaks?.forEach(Library.deleteIPA)
+        }
+        localLibrary.removeAll { $0.bundleID == bundleID }
+        Library.deleteKept(for: bundleID)
+        icons[bundleID] = nil
+        refreshedUntil[bundleID] = nil
+        lastUsed[bundleID] = nil
+        missingSince[bundleID] = nil
+    }
+
+    /// Does the same for apps that went away without Nimbus: deleted from the Home Screen, say,
+    /// or by the Mac. Archived apps aren't on the device either, but those keep everything.
+    private func cleanUpAfterRemovedApps(udid: String) async {
+        let there = (deviceApps ?? []).map(\.bundleId)
+        // Nimbus is on the device, so a list without it isn't complete.
+        guard !isBusy, let own = Bundle.main.bundleIdentifier, there.contains(own) else { return }
+        let fromMac = library.filter { FileManager.default.fileExists(atPath: $0.ipaURL.path) }
+        let missing = Library.keptBundleIDs()
+            .union((fromMac + localLibrary).map(\.bundleID))
+            .subtracting(there)
+            .filter { !Library.isArchived($0) }
+        let (since, gone) = RemovedApps.look(at: missing, since: missingSince, now: .now)
+        missingSince = since
+        guard !gone.isEmpty else { return }
+        // iOS can also take an app off by itself, to save space, and keep its data. The list
+        // doesn't have those, so this asks about them.
+        guard let left = try? await Engine.runOnce("remaining", args: [udid, own] + gone).remaining,
+              left.contains(own), !isBusy else { return }
+        gone.subtracting(left).forEach(forget)
     }
 
     // MARK: Archiving

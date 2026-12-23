@@ -143,7 +143,9 @@ NIMBUS_DEVICE_ADDRESS=<device IP> NIMBUS_PAIRING_FILE=pairing.plist nimbus-helpe
 ```
 
 Nimbus keeps a copy of every app you install in `~/Library/Application Support/Nimbus`, so it can refresh
-them later. The sources you added are cached in `sources.json` in the same folder.
+them later, and one in Nimbus on the iPhone. Removing an app removes its copies as well. When you delete an app
+from the Home Screen instead, Nimbus on the iPhone clears them once the app has been gone for a day. The sources
+you added are cached in `sources.json` in the same folder on the Mac.
 
 Nimbus only loads sources and downloads over HTTPS. It leaves out apps for Patreon supporters, because
 downloading those needs a Patreon sign-in.

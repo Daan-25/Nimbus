@@ -4,6 +4,7 @@
 //!   nimbus-helper client-info   prints the identity Nimbus reports to Apple
 //!   nimbus-helper devices       prints the connected devices
 //!   nimbus-helper apps UDID     prints the sideloaded apps on a device
+//!   nimbus-helper remaining UDID BUNDLE_ID…    prints which of these are still there, also when offloaded
 //!   nimbus-helper uninstall UDID BUNDLE_ID
 //!   nimbus-helper deactivate UDID BUNDLE_ID FOLDER   takes an app's profile off the device, keeping app and data
 //!   nimbus-helper activate UDID BUNDLE_ID FOLDER     puts that profile back

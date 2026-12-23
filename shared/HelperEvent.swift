@@ -22,6 +22,8 @@ struct HelperEvent: Decodable, Sendable {
     var version: String?
     var expires: String?
     var apps: [DeviceApp]?
+    /// Which of the apps that were asked about are still on the device, also when iOS offloaded them.
+    var remaining: [String]?
     var teamId: String?
     var appIdsUsed: Int?
     var appIdsMax: Int?

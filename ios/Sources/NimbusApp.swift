@@ -94,6 +94,7 @@ struct ContentView: View {
         .task {
             model.start()
             await model.check()
+            await model.followMac()
         }
         // An .ipa opened with Nimbus from Files, Safari or the share sheet.
         .onOpenURL { url in

@@ -74,6 +74,7 @@ async fn dispatch(command: &str, args: &[String]) -> Result<()> {
         "client-info" => print_client_info(),
         "devices" => list_devices().await,
         "apps" => list_apps(arg(0)?).await,
+        "remaining" => list_remaining(arg(0)?, args.get(1..).unwrap_or_default()).await,
         "icons" => save_icons(arg(0)?, Path::new(arg(1)?), args.get(2..).unwrap_or_default()).await,
         "uninstall" => uninstall(arg(0)?, arg(1)?).await,
         "install" => install().await,
@@ -223,6 +224,21 @@ async fn list_apps(udid: &str) -> Result<()> {
     }
     list.sort_by_key(|a| a["name"].as_str().unwrap_or_default().to_lowercase());
     io::emit(json!({ "event": "apps", "apps": list }));
+    Ok(())
+}
+
+/// Which of these apps the device still has something of, also when iOS offloaded them.
+async fn list_remaining(udid: &str, bundle_ids: &[String]) -> Result<()> {
+    let mut link = device::link_for(Some(udid)).await?;
+    let mut client = link
+        .installation_proxy()
+        .await
+        .map_err(|e| anyhow!("Can't read the apps on your device: {e}"))?;
+    let there = device::every_bundle_id(&mut client)
+        .await
+        .map_err(|e| anyhow!("Can't read the apps on your device: {e}"))?;
+    let remaining: Vec<_> = bundle_ids.iter().filter(|id| there.contains(*id)).collect();
+    io::emit(json!({ "event": "remaining", "remaining": remaining }));
     Ok(())
 }
 
