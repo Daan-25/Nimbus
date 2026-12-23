@@ -148,10 +148,16 @@ async fn dispatch(command: &str, args: &[String]) -> Result<()> {
 fn explain(message: &str) -> String {
     let hint = if message.contains("429") {
         "Apple is rate limiting sign-ins right now (HTTP 429). Wait at least an hour before trying again; every new attempt resets the clock."
-    } else if message.contains("-20101") || message.to_lowercase().contains("incorrect") {
-        "Your Apple ID or password is incorrect."
-    } else if message.contains("-22411") || message.contains("-22421") {
+    } else if ["-22411", "-22421", "-21669"]
+        .iter()
+        .any(|code| message.contains(code))
+    {
         "Apple didn't accept the verification code. Request a new one and try again."
+    } else if message.contains("-20101")
+        || message.contains("-22406")
+        || message.to_lowercase().contains("incorrect")
+    {
+        "Apple didn't accept your Apple ID or password. Check them in Settings before you try again: too many wrong tries can lock your account."
     } else if device::is_local() && message.contains("Can't connect to") {
         "Can't reach this device. Turn on LocalDevVPN and try again."
     } else if message.contains("does not have pairing file") && !device::is_local() {
@@ -791,6 +797,27 @@ async fn revoke_certs_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_password_is_explained() {
+        for message in [
+            "Auth error -22406: Enter the correct password for this Apple Account",
+            "Auth error -20101: Your Apple ID or password was incorrect.",
+        ] {
+            let text = explain(message);
+            assert!(
+                text.starts_with("Apple didn't accept your Apple ID or password."),
+                "{text}"
+            );
+            assert!(text.ends_with(message));
+        }
+        let text = explain("Auth error -21669: Incorrect verification code.");
+        assert!(
+            text.starts_with("Apple didn't accept the verification code."),
+            "{text}"
+        );
+        assert_eq!(explain("Something else"), "Something else");
+    }
 
     #[test]
     fn altstore_apps_get_their_app_group() {
